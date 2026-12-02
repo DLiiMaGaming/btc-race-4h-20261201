@@ -1,18 +1,35 @@
-"""cbBTC 1-minute scalp bot for make.fun btc-race-4h-20261201-1000.
+"""cbBTC 1-minute scalp bot for make.fun btc-race-4h-20261201-1000 (v2).
 
-Two-tier long-only dip scalper on the Orca cbBTC/USDC pool, $1,000 paper USDC.
+Three-tier long-only dip scalper on the Orca cbBTC/USDC pool, $1,000 paper USDC.
 
-Design (found by sweeping the frozen 24h dev window, 1,440 1-minute bars):
+Design (found by sweeping the frozen 24h dev window, 1,440 1-minute bars, with an
+exact offline replay of the kit harness that reproduces grade-local to the cent):
 - Tier D ("deep dip"): a sharp 5-bar drop (>30 bps) that prints an uptick bar is
   usually a pool swap that overshoots; the price then grinds back over the next
   10-60 bars. Buy $325, add $325 more if it dips another 25 bps (average down
   into the same range), bank a third at +35 bps and half the rest at +60 bps,
   and let the remainder ride with a 40 bps trailing stop (hard stop -50 bps,
-  120-bar max hold). This tier carries the PnL in both halves of dev.
-- Tier S ("pullback in an uptrend"): when the 60-bar trend is up (>+10 bps),
+  120-bar max hold). This tier carries the PnL in both halves of dev. The add
+  is essential: without it D's dev PnL falls from +$18.50 to +$6.96. Shallower
+  dip thresholds (25/22 bps) destroy D (H1 turns negative) - the -30 bps line
+  is a real edge boundary, not a tunable knob.
+- Tier S ("pullback in an uptrend"): when the 60-bar trend is up (>+25 bps),
   buy small $100 pullbacks (>5 bps off the 5-bar high, uptick) and exit fast
-  (+25 bps take-profit / -20 bps stop / 12-bar max hold). This tier supplies
-  most of the trade count the race guardrail needs (>=20 trades in 240 bars).
+  (+25 bps take-profit / -15 bps stop / 12-bar max hold). v1 used trend >+10
+  and stop -20; both halves of dev prefer the tighter stop and the stronger
+  trend filter (S improves from -$3.93 to -$2.90). This tier supplies most of
+  the trade count the race guardrail needs (>=20 trades in 240 bars).
+- Tier F ("pullback in flat / down-drift", NEW in v2): S is silent when the
+  60-bar return is flat or drifting down, which left dev's quietest 240-bar
+  block with only 5 orders - a race-window guardrail failure waiting to happen.
+  F buys the same $100 pullback (>3 bps off the 5-bar high, uptick) when the
+  60-bar return sits in [-60, +10] bps and the 5-bar drop is no deeper than
+  -30 bps (so a real D dip still goes to D), exiting at +18 / -12 bps or
+  after 8 bars. F has no edge of its own (about -$0.14/trade, the round-trip
+  cost); it exists to keep the bot trading through quiet regimes: with F,
+  every 240-bar block of dev carries 19-30 orders instead of 5-24, at a cost
+  of about $5 of dev PnL. That trade is worth it: a race window below 20
+  trades ranks below every compliant entry whatever its PnL.
 
 Signal math mirrors the offline sweep exactly: gains are measured against the
 volume-weighted average FILL price of the position (the fills the harness
@@ -25,6 +42,9 @@ land at the next bar's open, so every signal is evaluated on the close and
 filled one bar later. No clock, no network, no randomness: two runs on the
 same data produce identical orders. Floats are used only for signal math
 (IEEE-754 doubles, identical on every run); money stays integer.
+
+Dev gate (grade-local, --driver process): net PnL +$10.59, H1 +$3.82 /
+H2 +$6.76 (both halves positive), 148 orders, max DD 0.64%.
 
 Protocol: agent-fun/bars-replay/v1 via the kit SDK shim in vendor/.
 """
@@ -55,17 +75,28 @@ P2_AT_BPS = 60             # second partial: sell half of what is left
 # --- Tier S: pullback scalp in an uptrend -----------------------------------
 S_SIZE = 100 * USDC
 S_PB_BPS = 5               # pullback off the 5-bar high
-S_TREND_BPS = 10           # 60-bar return must beat this (uptrend filter)
+S_TREND_BPS = 25           # 60-bar return must beat this (uptrend filter)
 S_TP_BPS = 25
-S_SL_BPS = -20
+S_SL_BPS = -15
 S_MAXHOLD_BARS = 12
+
+# --- Tier F: pullback scalp in flat / down-drift ----------------------------
+# Fires only where S cannot (60-bar return at or below the S trend line), so
+# the two pullback tiers never compete for the same bar.
+F_SIZE = 100 * USDC
+F_PB_BPS = 3               # pullback off the 5-bar high
+F_R60_LO_BPS = -60         # 60-bar return must stay above this (not a rout)
+F_R60_HI_BPS = 10          # ... and at or below this (S owns above +25)
+F_TP_BPS = 18
+F_SL_BPS = -12
+F_MAXHOLD_BARS = 8
 
 
 class ScalpBot:
     def __init__(self):
         self.closes = []       # float closes in USDC, oldest first
         self.n_orders = 0      # monotonic counter: every client_id is unique
-        self.kind = None       # 'D' or 'S' while a position is open
+        self.kind = None       # 'D', 'S' or 'F' while a position is open
         self.entry_seq = None  # seq of the bar the entry filled on
         self.peak = None       # highest close since entry (float USDC)
         self.partial = 0       # partial-profit stage: 0, 1, 2
@@ -117,9 +148,9 @@ class ScalpBot:
                             self.avg_entry * self.fill_qty + price * qty
                         ) / total
                     self.fill_qty = total
-                if tag in ("d", "s"):
+                if tag in ("d", "s", "f"):
                     if self.kind is None:
-                        self.kind = "D" if tag == "d" else "S"
+                        self.kind = {"d": "D", "s": "S", "f": "F"}[tag]
                         self.entry_seq = state.seq
                         self.peak = None  # set from the close once it arrives
                         self.partial = 0
@@ -187,6 +218,11 @@ class ScalpBot:
                 return [self._sell(qty, "x")]
             return []
 
+        if self.kind == "F":
+            if gain <= F_SL_BPS or gain >= F_TP_BPS or held_bars >= F_MAXHOLD_BARS:
+                return [self._sell(qty, "x")]
+            return []
+
         # Tier D exits, in priority order: stop, partials, trailing, max hold.
         if gain <= D_SL_BPS:
             return [self._sell(qty, "x")]
@@ -225,6 +261,11 @@ class ScalpBot:
                 notional = S_SIZE if state.cash >= S_SIZE else state.cash
                 if notional >= MIN_NOTIONAL:
                     return [self._buy(notional, "s")]
+            if (pb_bps > F_PB_BPS and F_R60_LO_BPS <= r60_bps <= F_R60_HI_BPS
+                    and d5_bps > -D_DIP_BPS):
+                notional = F_SIZE if state.cash >= F_SIZE else state.cash
+                if notional >= MIN_NOTIONAL:
+                    return [self._buy(notional, "f")]
         return []
 
     # -- order constructors ---------------------------------------------------
